@@ -1,14 +1,16 @@
 """
-Сповіщення про графік відключень ДТЕК (dtek-krem) для однієї черги.
+Сповіщення про графік відключень ДТЕК (dtek-krem) для кількох черг.
 Запускається GitHub Actions кожні 30 хв (одноразовий запуск, не постійна програма).
 
-Що робить за один запуск:
+Хто на яку чергу підписаний, зберігає Cloudflare Worker (worker.js): він відповідає
+на /start і кнопки. Цей скрипт за один запуск:
   1. Відкриває https://www.dtek-krem.com.ua/ua/shutdowns браузером Chromium
      (сайт за захистом Incapsula) і бере window.DisconSchedule.fact.
-  2. Якщо графік черги змінився або з'явився новий день — надсилає повідомлення.
-  3. Раз на день (після DAILY_HOUR за Києвом) надсилає графік на сьогодні.
-  4. Тримає закріплене повідомлення з актуальним графіком (дивитися будь-коли).
-  5. Зберігає стан у state.json (workflow комітить його в репозиторій).
+  2. Передає Worker'у актуальні графіки всіх черг із QUEUES.
+  3. Якщо графік черги змінився або з'явився новий день — пише підписникам цієї черги.
+  4. Раз на день (після DAILY_HOUR за Києвом) надсилає графік на сьогодні.
+  5. Оновлює закріплене повідомлення в кожного підписника.
+  6. Зберігає стан у state.json (workflow комітить його; ID чатів там немає).
 
 Формат fact: data -> {"<unix_ts 00:00 Київ>": {"GPV5.2": {"1".."24": стан}}}
 "1" = 00:00–01:00. Стани: yes / no / first (нема перші 30 хв) / second (нема другі 30 хв).
@@ -18,6 +20,7 @@ import asyncio
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,13 +31,14 @@ from zoneinfo import ZoneInfo
 URL = "https://www.dtek-krem.com.ua/ua/shutdowns"
 KYIV = ZoneInfo("Europe/Kyiv")
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-CHAT_ID = os.environ["CHAT_ID"]
-GROUP = os.getenv("GROUP", "5.2")
+WORKER_URL = os.environ["WORKER_URL"].strip().rstrip("/")
+API_SECRET = os.environ["API_SECRET"].strip()
+GROUPS = [g.strip() for g in os.getenv("QUEUES", "5.2,1.1").split(",") if g.strip()]
 DAILY_HOUR = int(os.getenv("DAILY_HOUR", "7"))
 STATE_FILE = Path(os.getenv("STATE_FILE", "state.json"))
 FAIL_ALERT_AFTER = 6  # 6 невдалих запусків поспіль (~3 год) -> одне попередження
-GKEY = f"GPV{GROUP}"
-TG_ERRORS: list[str] = []
+TG_API = os.getenv("TG_API", "https://api.telegram.org")
+PANEL_KEYBOARD = json.dumps({"inline_keyboard": [[{"text": "⬅️ Змінити чергу", "callback_data": "menu"}]]})
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
 
@@ -46,24 +50,91 @@ HALVES = {
 }
 
 
-# ---------- Telegram ----------
-def tg(method: str, **params) -> dict:
-    data = urllib.parse.urlencode(params).encode()
-    req = urllib.request.Request(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", data=data)
+# ---------- Worker ----------
+def worker(path: str, **body) -> dict:
+    req = urllib.request.Request(
+        WORKER_URL + path, data=json.dumps(body).encode(),
+        headers={"Authorization": f"Bearer {API_SECRET}", "Content-Type": "application/json",
+                 "User-Agent": "dtek-notify/2.0"})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
             return json.load(r)
     except urllib.error.HTTPError as e:
-        return json.load(e)
+        raise RuntimeError(f"Worker {path}: HTTP {e.code} {e.read().decode(errors='replace')[:200]}") from e
 
 
-def send(text: str, silent=False) -> dict:
-    r = tg("sendMessage", chat_id=CHAT_ID, text=text, parse_mode="HTML",
-           disable_notification=str(silent).lower())
-    if not r.get("ok"):
-        print("Telegram error:", r, file=sys.stderr)
-        TG_ERRORS.append(r.get("description", str(r)))
+# ---------- Telegram ----------
+def tg(method: str, **params) -> dict:
+    """Запит до Telegram; при ліміті (429) або збої мережі пробує до 3 разів."""
+    data = urllib.parse.urlencode(params).encode()
+    r = {}
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(f"{TG_API}/bot{BOT_TOKEN}/{method}", data=data, timeout=30) as resp:
+                return json.load(resp)
+        except urllib.error.HTTPError as e:
+            try:
+                r = json.load(e)
+            except ValueError:
+                r = {"ok": False, "error_code": e.code, "description": f"HTTP {e.code}"}
+            if e.code != 429 and e.code < 500:
+                return r
+            pause = (r.get("parameters") or {}).get("retry_after", 2)
+        except OSError as e:
+            r, pause = {"ok": False, "description": f"мережа: {type(e).__name__}"}, 2
+        if attempt < 2:
+            time.sleep(min(pause, 60))
     return r
+
+
+def is_gone(r: dict) -> bool:
+    """Користувач заблокував бота або чату вже немає."""
+    return r.get("error_code") == 403 or "chat not found" in r.get("description", "")
+
+
+class Subscribers:
+    def __init__(self):
+        self.chats = worker("/api/chats")["chats"]
+        self.gone: set[int] = set()
+        self.errors: list[str] = []
+
+    def of(self, group: str | None = None) -> list[dict]:
+        return [c for c in self.chats
+                if c["chat_id"] not in self.gone and (group is None or c["grp"] == group)]
+
+    def _check(self, r: dict) -> bool:
+        if r.get("ok") or "not modified" in r.get("description", ""):
+            return True
+        print("Telegram error:", r.get("error_code"), r.get("description"), file=sys.stderr)
+        return False
+
+    def broadcast(self, text: str, group: str | None = None, silent=False) -> bool:
+        """False — не дійшло нікому через збій (тоді наступний запуск повторить)."""
+        delivered = failed = 0
+        for c in self.of(group):
+            r = tg("sendMessage", chat_id=c["chat_id"], text=text, parse_mode="HTML",
+                   disable_notification=str(silent).lower())
+            if self._check(r):
+                delivered += 1
+            elif is_gone(r):
+                self.gone.add(c["chat_id"])
+            else:
+                failed += 1
+                self.errors.append(r.get("description", str(r)))
+            time.sleep(0.05)  # не більше ~20 повідомлень за секунду
+        return delivered > 0 or failed == 0
+
+    def update_panels(self, group: str, text: str):
+        for c in self.of(group):
+            if c["panel_id"]:
+                self._check(tg("editMessageText", chat_id=c["chat_id"], message_id=c["panel_id"],
+                               text=text, parse_mode="HTML", reply_markup=PANEL_KEYBOARD))
+                time.sleep(0.05)
+
+    def cleanup(self):
+        if self.gone:
+            worker("/api/remove", chat_ids=sorted(self.gone))
+            print(f"Видалено неактивних підписників: {len(self.gone)}")
 
 
 # ---------- ДТЕК ----------
@@ -189,11 +260,12 @@ def day_slots(hours: dict) -> list[int]:
     return out
 
 
-def extract_group(fact: dict) -> dict[str, list[int]]:
+def extract_group(fact: dict, group: str) -> dict[str, list[int]]:
+    gkey = f"GPV{group}"
     midnight = int(datetime.now(KYIV).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
     today = max(int(fact.get("today", 0)), midnight)
-    days = {str(int(ts)): day_slots(g[GKEY])
-            for ts, g in fact["data"].items() if int(ts) >= today and GKEY in g}
+    days = {str(int(ts)): day_slots(g[gkey])
+            for ts, g in fact["data"].items() if int(ts) >= today and gkey in g}
     return dict(sorted(days.items(), key=lambda kv: int(kv[0])))
 
 
@@ -241,83 +313,105 @@ def format_day(ts: str, slots: list[int]) -> str:
 
 # ---------- стан ----------
 def load_state() -> dict:
-    st = {"days": {}, "update": None, "pinned_id": None, "pinned_text": None,
-          "daily_sent": None, "fails": 0}
-    if STATE_FILE.exists():
-        st.update(json.loads(STATE_FILE.read_text(encoding="utf-8")))
-    return st
+    st = json.loads(STATE_FILE.read_text(encoding="utf-8")) if STATE_FILE.exists() else {}
+    groups = st.get("groups")
+    if groups is None:
+        # state.json попередньої версії бота: там була лише черга 5.2
+        groups = {"5.2": {"days": st["days"], "daily_sent": st.get("daily_sent")}} if st.get("days") else {}
+    return {"groups": groups, "update": st.get("update"), "fails": st.get("fails", 0)}
 
 
 def save_state(st: dict):
     STATE_FILE.write_text(json.dumps(st, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
-def update_pinned(st: dict, text: str):
-    if text == st.get("pinned_text"):
-        return
-    if st.get("pinned_id"):
-        r = tg("editMessageText", chat_id=CHAT_ID, message_id=st["pinned_id"],
-               text=text, parse_mode="HTML")
-        if r.get("ok") or "not modified" in r.get("description", ""):
-            st["pinned_text"] = text
-            return
-    r = send(text, silent=True)
-    if r.get("ok"):
-        mid = r["result"]["message_id"]
-        tg("pinChatMessage", chat_id=CHAT_ID, message_id=mid, disable_notification="true")
-        st["pinned_id"], st["pinned_text"] = mid, text
-
-
 # ---------- головне ----------
+def setup_bot():
+    """Готує базу Worker'а і під'єднує до нього бота (повторний виклик безпечний)."""
+    worker("/api/init", groups=GROUPS)
+    r = tg("setWebhook", url=f"{WORKER_URL}/telegram", secret_token=API_SECRET,
+           allowed_updates=json.dumps(["message", "callback_query", "my_chat_member"]))
+    if not r.get("ok"):
+        raise RuntimeError(f"Telegram setWebhook: {r.get('description')}")
+    tg("setMyCommands", commands=json.dumps([
+        {"command": "start", "description": "Обрати або змінити чергу"},
+        {"command": "stop", "description": "Вимкнути сповіщення"}]))
+
+
+def process_group(group: str, gst: dict, days: dict, subs: Subscribers, source: str):
+    now = datetime.now(KYIV)
+    today = now.date().isoformat()
+
+    # 1) нові дні та зміни; якщо не дійшло нікому — старе значення лишається, буде повтор
+    known = {ts: s for ts, s in gst.get("days", {}).items() if ts in days}
+    for ts, slots in days.items():
+        old = known.get(ts)
+        if old != slots:
+            head = "🆕 Новий графік" if old is None else "🔄 Графік змінено"
+            if subs.broadcast(f"{head} — черга {group}\n\n{format_day(ts, slots)}\n\n{source}", group):
+                known[ts] = slots
+    gst["days"] = known
+
+    # 2) щоденне повідомлення
+    if now.hour >= DAILY_HOUR and gst.get("daily_sent") != today:
+        tday = next((ts for ts in days if day_date(ts) == now.date()), None)
+        body = format_day(tday, days[tday]) if tday else "Графік на сьогодні: N/A (ДТЕК не опублікував)"
+        if subs.broadcast(f"☀️ Графік на сьогодні — черга {group}\n\n{body}", group):
+            gst["daily_sent"] = today
+
+
+def panel_text(group: str, days: dict, source: str) -> str:
+    body = "\n\n".join(format_day(ts, s) for ts, s in days.items()) or "Даних немає (N/A)"
+    return f"📌 <b>Актуальний графік — черга {group}</b>\n\n{body}\n\n{source}"
+
+
 def main():
+    try:
+        setup_bot()
+    except Exception as e:
+        print(f"::error::{e}. Перевірте секрети BOT_TOKEN, WORKER_URL, API_SECRET.")
+        sys.exit(1)
+
     st = load_state()
     try:
         fact = asyncio.run(fetch_fact())
     except Exception as e:
         print(e, file=sys.stderr)
-        st["fails"] = st.get("fails", 0) + 1
-        if st["fails"] == FAIL_ALERT_AFTER:
-            send("⚠️ Вже ~3 год не вдається отримати графік із сайту ДТЕК. "
-                 "Показую останній відомий (закріплене повідомлення).")
+        st["fails"] += 1
         save_state(st)
+        if st["fails"] == FAIL_ALERT_AFTER:
+            subs = Subscribers()
+            subs.broadcast("⚠️ Вже ~3 год не вдається отримати графік із сайту ДТЕК. "
+                           "Показую останній відомий (закріплене повідомлення).")
+            subs.cleanup()
         print("::error::Ні сайт ДТЕК, ні запасне джерело не віддали графік (див. лог вище)")
         sys.exit(1)
-    if st.get("fails", 0) >= FAIL_ALERT_AFTER:
-        send("✅ Зв'язок із сайтом ДТЕК відновлено.", silent=True)
-    st["fails"] = 0
 
     upd = fact.get("update", "N/A")
-    days = extract_group(fact)
+    source = f"ДТЕК оновив: {upd}\nДжерело: {SOURCE_USED}"
+    days = {g: extract_group(fact, g) for g in GROUPS}
+    panels = {g: panel_text(g, days[g], source) for g in GROUPS}
 
-    # 1) нові дні та зміни
-    for ts, slots in days.items():
-        old = st["days"].get(ts)
-        if old != slots:
-            head = "🆕 Новий графік" if old is None else "🔄 Графік змінено"
-            send(f"{head} — черга {GROUP}\n\n{format_day(ts, slots)}\n\nДТЕК оновив: {upd}\nДжерело: {SOURCE_USED}")
+    # спершу графіки у Worker, щоб кнопки одразу показували нове
+    worker("/api/schedules", texts=panels)
+    subs = Subscribers()
 
-    # 2) щоденне повідомлення
-    now = datetime.now(KYIV)
-    today = now.date().isoformat()
-    if now.hour >= DAILY_HOUR and st.get("daily_sent") != today:
-        tday = next((ts for ts in days if day_date(ts) == now.date()), None)
-        body = format_day(tday, days[tday]) if tday else "Графік на сьогодні: N/A (ДТЕК не опублікував)"
-        send(f"☀️ Графік на сьогодні — черга {GROUP}\n\n{body}")
-        st["daily_sent"] = today
+    if st["fails"] >= FAIL_ALERT_AFTER:
+        subs.broadcast("✅ Зв'язок із сайтом ДТЕК відновлено.", silent=True)
+    st["fails"] = 0
 
-    # 3) закріплене повідомлення
-    body = "\n\n".join(format_day(ts, s) for ts, s in days.items()) or "Даних немає (N/A)"
-    update_pinned(st, f"📌 <b>Актуальний графік — черга {GROUP}</b>\n\n{body}\n\nДТЕК оновив: {upd}\nДжерело: {SOURCE_USED}")
-
-    if TG_ERRORS:
-        # не запам'ятовуємо графік, щоб наступний запуск надіслав його повторно
-        print(f"::error::Telegram не прийняв повідомлення: {TG_ERRORS[0]}. "
-              "Перевірте секрети BOT_TOKEN і CHAT_ID та чи натиснули ви /start у боті.")
-        save_state(st)
-        sys.exit(1)
-    st["days"], st["update"] = days, upd
+    for g in GROUPS:
+        process_group(g, st["groups"].setdefault(g, {}), days[g], subs, source)
+        subs.update_panels(g, panels[g])
+    st["update"] = upd
     save_state(st)
-    print(f"OK: черга {GROUP}, днів у графіку: {len(days)}, ДТЕК оновив: {upd}")
+    subs.cleanup()
+
+    print("OK: " + ", ".join(f"черга {g} — підписників {len(subs.of(g))}, днів {len(days[g])}" for g in GROUPS)
+          + f"; ДТЕК оновив: {upd}")
+    if subs.errors:
+        print(f"::error::Telegram не прийняв повідомлень: {len(subs.errors)}. Перша помилка: {subs.errors[0]}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
