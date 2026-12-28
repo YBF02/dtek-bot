@@ -49,8 +49,9 @@ jobs:
         run: xvfb-run -a python dtek_notify.py
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          CHAT_ID: ${{ secrets.CHAT_ID }}
-          GROUP: "5.2"
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          API_SECRET: ${{ secrets.API_SECRET }}
+          QUEUES: "5.2,1.1"          # черги через кому; кнопки в боті з'являться самі
           DAILY_HOUR: "7"
           HEADFUL: "1"
 
