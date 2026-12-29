@@ -6,7 +6,7 @@
 на /start і кнопки. Цей скрипт за один запуск:
   1. Відкриває https://www.dtek-krem.com.ua/ua/shutdowns браузером Chromium
      (сайт за захистом Incapsula) і бере window.DisconSchedule.fact.
-  2. Передає Worker'у актуальні графіки всіх черг із QUEUES.
+  2. Малює картинку графіка і передає Worker'у графіки всіх черг із QUEUES.
   3. Якщо графік черги змінився або з'явився новий день — пише підписникам цієї черги.
   4. Раз на день (після DAILY_HOUR за Києвом) надсилає графік на сьогодні.
   5. Оновлює закріплене повідомлення в кожного підписника.
@@ -17,6 +17,9 @@
 """
 
 import asyncio
+import base64
+import hashlib
+import io
 import json
 import os
 import sys
@@ -38,6 +41,7 @@ DAILY_HOUR = int(os.getenv("DAILY_HOUR", "7"))
 STATE_FILE = Path(os.getenv("STATE_FILE", "state.json"))
 FAIL_ALERT_AFTER = 6  # 6 невдалих запусків поспіль (~3 год) -> одне попередження
 TG_API = os.getenv("TG_API", "https://api.telegram.org")
+CAPTION_LIMIT = 1024  # обмеження Telegram на підпис під фото
 PANEL_KEYBOARD = json.dumps({"inline_keyboard": [[{"text": "⬅️ Змінити чергу", "callback_data": "menu"}]]})
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
@@ -108,12 +112,21 @@ class Subscribers:
         print("Telegram error:", r.get("error_code"), r.get("description"), file=sys.stderr)
         return False
 
-    def broadcast(self, text: str, group: str | None = None, silent=False) -> bool:
+    @staticmethod
+    def _send(chat_id: int, text: str, silent: bool, photo: str | None) -> dict:
+        common = {"chat_id": chat_id, "parse_mode": "HTML", "disable_notification": str(silent).lower()}
+        if photo and len(text) <= CAPTION_LIMIT:
+            r = tg("sendPhoto", photo=photo, caption=text, **common)
+            if r.get("ok") or is_gone(r):
+                return r
+            print("Картинка не надіслалась, шлю текст:", r.get("description"), file=sys.stderr)
+        return tg("sendMessage", text=text, **common)
+
+    def broadcast(self, text: str, group: str | None = None, silent=False, photo: str | None = None) -> bool:
         """False — не дійшло нікому через збій (тоді наступний запуск повторить)."""
         delivered = failed = 0
         for c in self.of(group):
-            r = tg("sendMessage", chat_id=c["chat_id"], text=text, parse_mode="HTML",
-                   disable_notification=str(silent).lower())
+            r = self._send(c["chat_id"], text, silent, photo)
             if self._check(r):
                 delivered += 1
             elif is_gone(r):
@@ -124,12 +137,20 @@ class Subscribers:
             time.sleep(0.05)  # не більше ~20 повідомлень за секунду
         return delivered > 0 or failed == 0
 
-    def update_panels(self, group: str, text: str):
+    def update_panels(self, group: str, text: str, photo: str | None):
         for c in self.of(group):
-            if c["panel_id"]:
-                self._check(tg("editMessageText", chat_id=c["chat_id"], message_id=c["panel_id"],
-                               text=text, parse_mode="HTML", reply_markup=PANEL_KEYBOARD))
-                time.sleep(0.05)
+            if not c["panel_id"]:
+                continue
+            target = {"chat_id": c["chat_id"], "message_id": c["panel_id"], "reply_markup": PANEL_KEYBOARD}
+            attempts = [("editMessageText", {"text": text, "parse_mode": "HTML"}),
+                        ("editMessageCaption", {"caption": text, "parse_mode": "HTML"})]
+            if photo and len(text) <= CAPTION_LIMIT:
+                attempts.insert(0, ("editMessageMedia", {"media": json.dumps(
+                    {"type": "photo", "media": photo, "caption": text, "parse_mode": "HTML"})}))
+            for method, params in attempts:
+                if self._check(tg(method, **target, **params)):
+                    break
+            time.sleep(0.05)
 
     def cleanup(self):
         if self.gone:
@@ -311,6 +332,103 @@ def format_day(ts: str, slots: list[int]) -> str:
     return "\n".join(lines)
 
 
+# ---------- картинка ----------
+FONT_DIR = Path(os.getenv("FONT_DIR", "/usr/share/fonts/truetype/dejavu"))
+
+
+def draw_schedule(group: str, days: dict[str, list[int]], updated: str) -> bytes:
+    """PNG: рядок із 24 годин на кожен день. Сіре — світла немає, біле — є."""
+    from PIL import Image, ImageDraw, ImageFont
+    k = 2  # малюємо вдвічі більшим і зменшуємо, щоб краї були гладкі
+    ink, muted, grid, off, yellow = "#1c2536", "#6b7280", "#b4bac4", "#c9ced6", "#ffd94a"
+    pad, cw, head_h, cell_h, day_h = 40, 50, 74, 74, 236
+    w, h = pad * 2 + cw * 24, 130 + day_h * max(len(days), 1) + 76
+    img = Image.new("RGB", (w * k, h * k), "white")
+    d = ImageDraw.Draw(img)
+
+    def font(size, bold=True):
+        return ImageFont.truetype(str(FONT_DIR / ("DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf")), size * k)
+
+    def text(x, y, t, size, fill=ink, anchor="lm", bold=True):
+        d.text((x * k, y * k), t, font=font(size, bold), fill=fill, anchor=anchor)
+
+    def rect(x0, y0, x1, y1, **kw):
+        d.rectangle((x0 * k, y0 * k, x1 * k, y1 * k), **kw)
+
+    def bolt(cx, cy, crossed):
+        pts = [(3, -17), (-10, 3), (-1, 3), (-4, 17), (10, -4), (1, -4)]
+        d.polygon([((cx + x) * k, (cy + y) * k) for x, y in pts], fill=ink if crossed else yellow)
+        if crossed:
+            line = [((cx - 13) * k, (cy - 13) * k), ((cx + 13) * k, (cy + 13) * k)]
+            d.line(line, fill=off, width=7 * k)
+            d.line(line, fill=ink, width=3 * k)
+
+    colors = {ON: "white", OFF: off, POSSIBLE: "#fff0b3"}
+    d.rounded_rectangle((pad * k, 28 * k, (pad + 250) * k, 92 * k), radius=32 * k, fill=yellow)
+    text(pad + 125, 60, f"Черга {group}", 32, anchor="mm")
+    text(pad + 280, 60, "Графік відключень", 32)
+
+    y = 130
+    if not days:
+        text(w / 2, y + day_h / 2, "Даних немає (N/A)", 32, muted, "mm")
+    for ts, slots in days.items():
+        date = day_date(ts)
+        word = {0: "Сьогодні ", 1: "Завтра "}.get((date - datetime.now(KYIV).date()).days, "")
+        text(pad, y + 22, f"{word}{date:%d.%m}", 30)
+        total = sum(s == OFF for s in slots)
+        text(w - pad, y + 22, f"Без світла: {dur(total)}" if total else "Відключень немає", 24, muted, "rm")
+        top, mid = y + 52, y + 52 + head_h
+        for i in range(24):
+            x = pad + i * cw
+            label = Image.new("RGB", (head_h * k, cw * k), "white")
+            ImageDraw.Draw(label).text((head_h * k / 2, cw * k / 2), f"{i:02d}-{i + 1:02d}",
+                                       font=font(20), fill=ink, anchor="mm")
+            img.paste(label.rotate(90, expand=True), (x * k, top * k))
+            a, b = slots[2 * i], slots[2 * i + 1]
+            rect(x, mid, x + cw / 2, mid + cell_h, fill=colors[a])
+            rect(x + cw / 2, mid, x + cw, mid + cell_h, fill=colors[b])
+            if a == b == OFF:
+                bolt(x + cw / 2, mid + cell_h / 2, True)
+        for i in range(25):
+            rect(pad + i * cw - .5, top, pad + i * cw + .5, mid + cell_h, fill=grid)
+        for yy in (top, mid, mid + cell_h):
+            rect(pad, yy - .5, w - pad, yy + .5, fill=grid)
+        y += day_h
+
+    y += 28
+    x = pad
+    legend = [((ON, ON), "Світло є"), ((OFF, OFF), "Немає"), ((OFF, ON), "Немає перші 30 хв"),
+              ((ON, OFF), "Немає другі 30 хв")]
+    if any(POSSIBLE in s for s in days.values()):
+        legend.append(((POSSIBLE, POSSIBLE), "Можливо"))
+    for (a, b), label in legend:
+        rect(x, y - 15, x + 15, y + 15, fill=colors[a])
+        rect(x + 15, y - 15, x + 30, y + 15, fill=colors[b])
+        rect(x, y - 15, x + 30, y + 15, outline=grid, width=k)
+        text(x + 40, y, label, 19, muted, bold=False)
+        x += 40 + d.textlength(label, font=font(19, False)) / k + 26
+    text(w - pad, 60, f"ДТЕК оновив: {updated}", 18, muted, "rm", bold=False)
+
+    out = io.BytesIO()
+    img.resize((w, h), Image.LANCZOS).save(out, "PNG", optimize=True)
+    return out.getvalue()
+
+
+def make_pictures(days: dict, updated: str) -> tuple[dict, dict]:
+    """(картинки для Worker'а, посилання на них). Без картинки бот просто шле текст."""
+    pictures, urls = {}, {}
+    for g in GROUPS:
+        try:
+            png = draw_schedule(g, days[g], updated)
+        except Exception as e:
+            print(f"::warning::Картинку для черги {g} не намальовано: {e}")
+            continue
+        pictures[g] = base64.b64encode(png).decode()
+        # хеш в адресі: Telegram кешує картинки за посиланням
+        urls[g] = f"{WORKER_URL}/img/{g}/{hashlib.sha256(png).hexdigest()[:16]}.png"
+    return pictures, urls
+
+
 # ---------- стан ----------
 def load_state() -> dict:
     st = json.loads(STATE_FILE.read_text(encoding="utf-8")) if STATE_FILE.exists() else {}
@@ -338,7 +456,8 @@ def setup_bot():
         {"command": "stop", "description": "Вимкнути сповіщення"}]))
 
 
-def process_group(group: str, gst: dict, days: dict, subs: Subscribers, source: str):
+def process_group(group: str, gst: dict, days: dict, subs: Subscribers, source: str,
+                  photo: str | None):
     now = datetime.now(KYIV)
     today = now.date().isoformat()
 
@@ -348,7 +467,7 @@ def process_group(group: str, gst: dict, days: dict, subs: Subscribers, source: 
         old = known.get(ts)
         if old != slots:
             head = "🆕 Новий графік" if old is None else "🔄 Графік змінено"
-            if subs.broadcast(f"{head} — черга {group}\n\n{format_day(ts, slots)}\n\n{source}", group):
+            if subs.broadcast(f"{head} — черга {group}\n\n{format_day(ts, slots)}\n\n{source}", group, photo=photo):
                 known[ts] = slots
     gst["days"] = known
 
@@ -356,7 +475,7 @@ def process_group(group: str, gst: dict, days: dict, subs: Subscribers, source: 
     if now.hour >= DAILY_HOUR and gst.get("daily_sent") != today:
         tday = next((ts for ts in days if day_date(ts) == now.date()), None)
         body = format_day(tday, days[tday]) if tday else "Графік на сьогодні: N/A (ДТЕК не опублікував)"
-        if subs.broadcast(f"☀️ Графік на сьогодні — черга {group}\n\n{body}", group):
+        if subs.broadcast(f"☀️ Графік на сьогодні — черга {group}\n\n{body}", group, photo=photo):
             gst["daily_sent"] = today
 
 
@@ -393,7 +512,8 @@ def main():
     panels = {g: panel_text(g, days[g], source) for g in GROUPS}
 
     # спершу графіки у Worker, щоб кнопки одразу показували нове
-    worker("/api/schedules", texts=panels)
+    pictures, urls = make_pictures(days, upd)
+    worker("/api/schedules", texts=panels, urls=urls, pictures=pictures)
     subs = Subscribers()
 
     if st["fails"] >= FAIL_ALERT_AFTER:
@@ -401,8 +521,12 @@ def main():
     st["fails"] = 0
 
     for g in GROUPS:
-        process_group(g, st["groups"].setdefault(g, {}), days[g], subs, source)
-        subs.update_panels(g, panels[g])
+        gst = st["groups"].setdefault(g, {})
+        process_group(g, gst, days[g], subs, source, urls.get(g))
+        version = hashlib.sha256((panels[g] + urls.get(g, "")).encode()).hexdigest()[:16]
+        if gst.get("panel") != version:  # закріплене чіпаємо, лише коли щось змінилось
+            subs.update_panels(g, panels[g], urls.get(g))
+            gst["panel"] = version
     st["update"] = upd
     save_state(st)
     subs.cleanup()
