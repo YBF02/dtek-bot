@@ -42,6 +42,7 @@ STATE_FILE = Path(os.getenv("STATE_FILE", "state.json"))
 FAIL_ALERT_AFTER = 6  # 6 невдалих запусків поспіль (~3 год) -> одне попередження
 TG_API = os.getenv("TG_API", "https://api.telegram.org")
 CAPTION_LIMIT = 1024  # обмеження Telegram на підпис під фото
+EMERGENCY_TEXT = "🚨 <b>Екстрені відключення: плановий графік не діє.</b>"
 PANEL_KEYBOARD = json.dumps({"inline_keyboard": [[{"text": "⬅️ Змінити чергу", "callback_data": "menu"}]]})
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
@@ -162,6 +163,7 @@ class Subscribers:
 HEADFUL = os.getenv("HEADFUL") == "1"          # у GitHub запускаємо "видимий" браузер під Xvfb
 BROWSER_STATE = Path(os.getenv("BROWSER_STATE", ".cache/browser_state.json"))
 MIRROR_URL = ("https://raw.githubusercontent.com/mrkaktuz/outages-data/data/dtek-krem.json")
+MIRROR2_URL = "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data/kyiv-region.json"
 SOURCE_USED = "сайт ДТЕК"
 
 STEALTH_JS = """
@@ -251,15 +253,47 @@ async def fetch_from_site() -> dict:
     raise RuntimeError("сайт ДТЕК не віддав графік")
 
 
+def get_json(url: str) -> dict:
+    with urllib.request.urlopen(url, timeout=30) as r:
+        return json.load(r)
+
+
+def has_today(fact: dict) -> bool:
+    today = datetime.now(KYIV).date()
+    return any(day_date(ts) == today for ts in fact.get("data") or {})
+
+
 def fetch_from_mirror() -> dict:
     """Публічна копія тих самих даних ДТЕК (github.com/mrkaktuz/outages-data)."""
-    with urllib.request.urlopen(MIRROR_URL, timeout=30) as r:
-        d = json.load(r)
+    d = get_json(MIRROR_URL)
     fact = (d.get("raw") or {}).get("fact") or {}
-    if not (d.get("status") or {}).get("ok") or not fact.get("data"):
-        raise RuntimeError("дзеркало без даних")
-    print(f"Дзеркало: OK (ДТЕК оновив {fact.get('update')})")
+    if not (d.get("status") or {}).get("ok") or not has_today(fact):
+        raise RuntimeError("немає свіжих даних")
     return fact
+
+
+def fetch_from_mirror2() -> dict:
+    """Друга незалежна копія (github.com/uapowerguardkit/outage-data-ua)."""
+    d = get_json(MIRROR2_URL)
+    fact = d.get("fact") or {}
+    if not (d.get("lastUpdateStatus") or {}).get("ok") or not has_today(fact):
+        raise RuntimeError("немає свіжих даних")
+    if not fact.get("update"):
+        changed = datetime.fromisoformat(d["lastUpdated"].replace("Z", "+00:00")).astimezone(KYIV)
+        fact["update"] = f"{changed:%d.%m.%Y %H:%M}"
+    return fact
+
+
+def fetch_emergency() -> bool | None:
+    """Чи оголошено екстрені відключення (тоді плановий графік не діє). None — невідомо."""
+    try:
+        d = get_json(MIRROR2_URL)
+        if not (d.get("lastUpdateStatus") or {}).get("ok") or not has_today(d.get("fact") or {}):
+            return None
+        return bool((d.get("meta") or {}).get("emergency"))
+    except Exception as e:
+        print(f"Ознаку екстрених відключень не отримано: {e}", file=sys.stderr)
+        return None
 
 
 async def fetch_fact() -> dict:
@@ -267,10 +301,17 @@ async def fetch_fact() -> dict:
     try:
         return await fetch_from_site()
     except Exception as e:
-        print(f"{e}; пробую запасне джерело", file=sys.stderr)
-    fact = await asyncio.to_thread(fetch_from_mirror)
-    SOURCE_USED = "копія даних ДТЕК (outages-data)"
-    return fact
+        print(f"{e}; пробую запасні джерела", file=sys.stderr)
+    for name, fetch in (("outages-data", fetch_from_mirror), ("outage-data-ua", fetch_from_mirror2)):
+        try:
+            fact = await asyncio.to_thread(fetch)
+        except Exception as e:
+            print(f"Запасне джерело {name}: {e}", file=sys.stderr)
+            continue
+        SOURCE_USED = f"копія даних ДТЕК ({name})"
+        print(f"Запасне джерело {name}: OK (оновлено {fact.get('update')})")
+        return fact
+    raise RuntimeError("жодне джерело не віддало графік")
 
 
 # ---------- обробка ----------
@@ -336,13 +377,13 @@ def format_day(ts: str, slots: list[int]) -> str:
 FONT_DIR = Path(os.getenv("FONT_DIR", "/usr/share/fonts/truetype/dejavu"))
 
 
-def draw_schedule(group: str, days: dict[str, list[int]], updated: str) -> bytes:
+def draw_schedule(group: str, days: dict[str, list[int]], updated: str, emergency=False) -> bytes:
     """PNG: рядок із 24 годин на кожен день. Сіре — світла немає, біле — є."""
     from PIL import Image, ImageDraw, ImageFont
     k = 2  # малюємо вдвічі більшим і зменшуємо, щоб краї були гладкі
     ink, muted, grid, off, yellow = "#1c2536", "#6b7280", "#b4bac4", "#c9ced6", "#ffd94a"
     pad, cw, head_h, cell_h, day_h = 40, 50, 74, 74, 236
-    w, h = pad * 2 + cw * 24, 130 + day_h * max(len(days), 1) + 76
+    w, h = pad * 2 + cw * 24, 130 + 20 * emergency + day_h * max(len(days), 1) + 76
     img = Image.new("RGB", (w * k, h * k), "white")
     d = ImageDraw.Draw(img)
 
@@ -368,7 +409,9 @@ def draw_schedule(group: str, days: dict[str, list[int]], updated: str) -> bytes
     text(pad + 125, 60, f"Черга {group}", 32, anchor="mm")
     text(pad + 280, 60, "Графік відключень", 32)
 
-    y = 130
+    if emergency:
+        text(pad, 112, "Екстрені відключення: плановий графік не діє", 24, "#c62828")
+    y = 130 + 20 * emergency
     if not days:
         text(w / 2, y + day_h / 2, "Даних немає (N/A)", 32, muted, "mm")
     for ts, slots in days.items():
@@ -407,19 +450,19 @@ def draw_schedule(group: str, days: dict[str, list[int]], updated: str) -> bytes
         rect(x, y - 15, x + 30, y + 15, outline=grid, width=k)
         text(x + 40, y, label, 19, muted, bold=False)
         x += 40 + d.textlength(label, font=font(19, False)) / k + 26
-    text(w - pad, 60, f"ДТЕК оновив: {updated}", 18, muted, "rm", bold=False)
+    text(w - pad, 60, f"Оновлено: {updated}", 18, muted, "rm", bold=False)
 
     out = io.BytesIO()
     img.resize((w, h), Image.LANCZOS).save(out, "PNG", optimize=True)
     return out.getvalue()
 
 
-def make_pictures(days: dict, updated: str) -> tuple[dict, dict]:
+def make_pictures(days: dict, updated: str, emergency: bool) -> tuple[dict, dict]:
     """(картинки для Worker'а, посилання на них). Без картинки бот просто шле текст."""
     pictures, urls = {}, {}
     for g in GROUPS:
         try:
-            png = draw_schedule(g, days[g], updated)
+            png = draw_schedule(g, days[g], updated, emergency)
         except Exception as e:
             print(f"::warning::Картинку для черги {g} не намальовано: {e}")
             continue
@@ -436,7 +479,8 @@ def load_state() -> dict:
     if groups is None:
         # state.json попередньої версії бота: там була лише черга 5.2
         groups = {"5.2": {"days": st["days"], "daily_sent": st.get("daily_sent")}} if st.get("days") else {}
-    return {"groups": groups, "update": st.get("update"), "fails": st.get("fails", 0)}
+    return {"groups": groups, "update": st.get("update"), "fails": st.get("fails", 0),
+            "emergency": st.get("emergency", False)}
 
 
 def save_state(st: dict):
@@ -475,7 +519,7 @@ def process_group(group: str, gst: dict, days: dict, subs: Subscribers, source: 
     if now.hour >= DAILY_HOUR and gst.get("daily_sent") != today:
         tday = next((ts for ts in days if day_date(ts) == now.date()), None)
         body = format_day(tday, days[tday]) if tday else "Графік на сьогодні: N/A (ДТЕК не опублікував)"
-        if subs.broadcast(f"☀️ Графік на сьогодні — черга {group}\n\n{body}", group, photo=photo):
+        if subs.broadcast(f"☀️ Графік на сьогодні — черга {group}\n\n{body}\n\n{source}", group, photo=photo):
             gst["daily_sent"] = today
 
 
@@ -503,22 +547,31 @@ def main():
             subs.broadcast("⚠️ Вже ~3 год не вдається отримати графік із сайту ДТЕК. "
                            "Показую останній відомий (закріплене повідомлення).")
             subs.cleanup()
-        print("::error::Ні сайт ДТЕК, ні запасне джерело не віддали графік (див. лог вище)")
+        print("::error::Ні сайт ДТЕК, ні запасні джерела не віддали графік (див. лог вище)")
         sys.exit(1)
 
     upd = fact.get("update", "N/A")
-    source = f"ДТЕК оновив: {upd}\nДжерело: {SOURCE_USED}"
+    emergency = fetch_emergency()
+    if emergency is None:  # невідомо — лишаємо попередній стан, щоб не оголосити хибне скасування
+        emergency = st["emergency"]
+    source = f"Оновлено: {upd}\nДжерело: {SOURCE_USED}"
+    if emergency:
+        source = f"{EMERGENCY_TEXT}\n\n{source}"
     days = {g: extract_group(fact, g) for g in GROUPS}
     panels = {g: panel_text(g, days[g], source) for g in GROUPS}
 
     # спершу графіки у Worker, щоб кнопки одразу показували нове
-    pictures, urls = make_pictures(days, upd)
+    pictures, urls = make_pictures(days, upd, emergency)
     worker("/api/schedules", texts=panels, urls=urls, pictures=pictures)
     subs = Subscribers()
 
     if st["fails"] >= FAIL_ALERT_AFTER:
         subs.broadcast("✅ Зв'язок із сайтом ДТЕК відновлено.", silent=True)
     st["fails"] = 0
+    if emergency != st["emergency"]:
+        if subs.broadcast(f"{EMERGENCY_TEXT}\nСвітло можуть вимикати поза графіком." if emergency
+                          else "✅ Екстрені відключення скасовано, знову діє плановий графік."):
+            st["emergency"] = emergency
 
     for g in GROUPS:
         gst = st["groups"].setdefault(g, {})
@@ -532,7 +585,7 @@ def main():
     subs.cleanup()
 
     print("OK: " + ", ".join(f"черга {g} — підписників {len(subs.of(g))}, днів {len(days[g])}" for g in GROUPS)
-          + f"; ДТЕК оновив: {upd}")
+          + f"; оновлено: {upd}")
     if subs.errors:
         print(f"::error::Telegram не прийняв повідомлень: {len(subs.errors)}. Перша помилка: {subs.errors[0]}")
         sys.exit(1)
